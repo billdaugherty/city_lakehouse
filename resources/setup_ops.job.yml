@@ -1,0 +1,15 @@
+# One-off setup job: creates the ops schema, audit tables and views.
+# Idempotent (CREATE ... IF NOT EXISTS / CREATE OR REPLACE VIEW), so it is safe to re-run.
+
+resources:
+  jobs:
+    setup_ops:
+      name: setup_ops
+
+      tasks:
+        - task_key: create_audit_tables
+          sql_task:
+            file:
+              path: ../src/ops/create_audit_tables.sql
+              source: WORKSPACE
+            warehouse_id: ${var.warehouse_id}

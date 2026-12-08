@@ -18,6 +18,10 @@ variables:
   gold_schema:
     description: Star schema and marts
     default: gold
+  warehouse_id:
+    description: Serverless SQL warehouse for SQL tasks
+    lookup:
+      warehouse: Serverless Starter Warehouse
 
 targets:
   dev:

@@ -8,3 +8,7 @@ scratch/**
 !scratch/README.md
 **/explorations/**
 **/!explorations/README.md
+
+# Local credentials and secrets
+.databrickscfg
+.env
