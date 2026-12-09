@@ -95,11 +95,19 @@ databricks bundle summary
 | Weather | Open-Meteo `api.open-meteo.com/v1/forecast` + archive API | none (non-commercial, CC BY 4.0, attribution required) | daily, by date |
 | Economic indicators | FRED `api.stlouisfed.org/fred/series/observations` | `api_key` param, `file_type=json` | monthly; values get revised, so keep vintages |
 
-Socrata specifics: page with `$limit`/`$offset` until a page comes back short; retry 429/5xx with backoff;
-timestamps are **Chicago local time with no timezone**; every value arrives as a string, and some fields may
-be missing entirely. Field names used so far (verify against the real API): `sr_number`, `sr_type`,
-`owner_department`, `status`, `origin`, `created_date`, `last_modified_date`, `closed_date`, `street_address`,
-`zip_code`, `ward`, `community_area`, `latitude`, `longitude`.
+Socrata specifics: **keyset paging** (`$where` "after the last (`last_modified_date`, `sr_number`)", ordered by both,
+until a short/empty page; never `$offset`, which skips rows when records change mid-run); retry 429/5xx and network
+errors with backoff (honour `Retry-After`); timestamps are **Chicago local time with no timezone**
+(`2026-12-07T00:13:34.000`, compared as fixed-width strings). Most values arrive as strings, but `duplicate` and
+`legacy_record` are JSON booleans and `location` is a nested object; empty fields are omitted entirely. Fields seen
+(verified 2026-12-08): `sr_number`, `sr_type`, `sr_short_code`, `created_department`, `owner_department`, `status`,
+`origin`, `created_date`, `last_modified_date`, `closed_date`, `street_address`, `street_number/direction/name/type`,
+`city`, `state`, `zip_code`, `ward`, `community_area`, `police_district/sector/beat`, `precinct`,
+`electrical_district`, `electricity_grid`, `x_coordinate`, `y_coordinate`, `latitude`, `longitude`, `location`,
+`duplicate`, `legacy_record`, `created_hour`, `created_day_of_week`, `created_month`.
+**Source instability (seen 2026-12-08):** during a portal refresh the API returned 503s/read timeouts, and 359
+records' `last_modified_date` moved *backwards* (we had already landed a newer version). Nothing was lost, but silver
+must decide deliberately whether "latest `last_modified_date`" or "latest `_ingested_at`" wins.
 
 ## Architecture
 
@@ -112,10 +120,12 @@ Source API ──► landing volume (raw NDJSON, ingest_date=YYYY-MM-DD/)
 
 **Ingestion pattern (landing):** a state file `<source_root>/_state/watermark.json` stores the newest
 incremental value landed. Each run pulls `> watermark − overlap_hours` (default 6); first run backfills
-`backfill_days` (default 7). The watermark is written **only after all pages land** (temp file + `os.replace`).
-Duplicates from the overlap are expected; silver removes them.
-A draft notebook for this exists outside the repo (`ingest_chicago_311.py`). It still needs to be wired to the
-audit helper, then generalised so a new Socrata source is mostly configuration.
+`backfill_days` (default 7), computed in the source's local time. The watermark is written **only after all pages
+land** (temp file + `os.replace`, verified to work on Volumes). Duplicates from the overlap are expected; silver
+removes them. Implemented in `src/city_lakehouse/ingest/socrata.py` (`SocrataSource` config + `land_incremental`,
+tests in `tests/test_socrata.py`); a source's notebook only defines its `SocrataSource` and wraps the call in
+`audit_run` (`src/ingest/chicago_311_land_raw.py`). Files: `ingest_date=<UTC date>/<UTC time>_<task_run_id>_pNNNN.json`,
+so a file traces back to its audit row. A run with no new records ends SKIPPED.
 
 **Gold ERD (agreed):**
 - Shared dimensions: `dim_date` (date_key, calendar_date, month_key, day_of_week, is_holiday),
@@ -184,7 +194,9 @@ Done: CLI and VSCodium setup, schemas `bronze/silver/gold`, landing volume, secr
 bundle skeleton with layer variables, ERD design, audit design (locked), template cleanup (sample notebook/job/tests,
 `main` script entry removed; README rewritten), audit tables and views in `workspace.ops` (created by the `setup_ops`
 job; deployed and run in dev), `audit.py` helper (unit tests run offline; verified end-to-end on serverless),
-`finalize_audit` notebook + `audit_smoke` health-check job (all four modes verified in dev).
+`finalize_audit` notebook + `audit_smoke` health-check job (all four modes verified in dev), Chicago 311 `land_raw`
+(job `ingest_chicago_311`: land_raw → finalize_audit, daily 06:00 Chicago; dev backfill landed 35,000 rows, then an
+incremental run 8,205 rows; no records missing versus the API).
 
 Testing: `uv run pytest`. `tests/conftest.py` starts Databricks Connect only when a test requests the `spark` fixture,
 so pure unit tests need no workspace. The `free` profile uses `auth_type=databricks-cli`, so the `databricks` binary
@@ -200,7 +212,10 @@ because tasks append concurrently); `job_id`/`job_run_id`/`task_run_id` are STRI
 2. ~~**Audit tables**~~ (done: `src/ops/create_audit_tables.sql` + `resources/setup_ops.job.yml`).
 3. ~~**`audit.py` helper**~~ (done).
 4. ~~**`finalize_audit` notebook**~~ (done).
-5. **Chicago 311 ingestion job** (`ingest_chicago_311`): land_raw → load_bronze → finalize_audit, using the helper.
+5. **Chicago 311 ingestion job** (`ingest_chicago_311`): ~~5a land_raw~~ (done). **5b `load_bronze`**: a generic Auto
+   Loader notebook (`source_name` parameter; `cloudFiles` JSON, all strings, `availableNow`; `_ingested_at`,
+   `_source_file`, `_rescued_data`; schema + checkpoint in the volume, excluding `_state/`; counts via
+   `run.delta_metrics`), then chain land_raw → load_bronze → finalize_audit.
 6. Generalise the Socrata ingestion; add traffic crashes, then weather and FRED.
 7. Silver (Lakeflow + expectations), gold star schema, AI/BI dashboard, cost dashboard from system tables.
 8. GitHub Actions: `bundle validate` on pull requests; later deploy.

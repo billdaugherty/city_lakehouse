@@ -1,0 +1,48 @@
+# Chicago 311 service requests: Socrata API -> landing volume (-> bronze in the next step) -> finalize_audit.
+# Daily at 06:00 Chicago time. Development mode pauses the schedule, so it only runs on its own in prod.
+
+resources:
+  jobs:
+    ingest_chicago_311:
+      name: ingest_chicago_311
+      description: Incremental load of Chicago 311 service requests from the Socrata API, audited in the ops schema.
+      max_concurrent_runs: 1   # runs share a watermark file; never run two at once
+      timeout_seconds: 3600
+
+      schedule:
+        quartz_cron_expression: "0 0 6 * * ?"
+        timezone_id: America/Chicago
+        pause_status: UNPAUSED
+
+      parameters:
+        - { name: catalog,       default: "${var.catalog}" }
+        - { name: ops_schema,    default: "${var.ops_schema}" }
+        - { name: bronze_schema, default: "${var.bronze_schema}" }
+        - { name: silver_schema, default: "${var.silver_schema}" }
+        - { name: gold_schema,   default: "${var.gold_schema}" }
+        - { name: job_id,        default: "{{job.id}}" }
+        - { name: job_run_id,    default: "{{job.run_id}}" }
+        - { name: job_name,      default: "{{job.name}}" }
+        - { name: environment,   default: "${bundle.target}" }
+        - { name: code_version,  default: "${bundle.git.commit}" }
+
+      tasks:
+        - task_key: land_raw
+          notebook_task:
+            notebook_path: ../src/ingest/chicago_311_land_raw.py
+            base_parameters:
+              task_run_id: "{{task.run_id}}"
+              task_key: "{{task.name}}"
+              attempt_number: "{{task.execution_count}}"
+              backfill_days: "7"
+              overlap_hours: "6"
+              page_size: "5000"
+
+        - task_key: finalize_audit
+          depends_on:
+            - task_key: land_raw
+          run_if: ALL_DONE
+          notebook_task:
+            notebook_path: ../src/ops/finalize_audit.py
+            base_parameters:
+              trigger_type: "{{job.trigger.type}}"
