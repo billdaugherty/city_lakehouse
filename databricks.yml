@@ -18,6 +18,9 @@ variables:
   gold_schema:
     description: Star schema and marts
     default: gold
+  ops_schema:
+    description: Audit tables and other operational metadata
+    default: ops
   warehouse_id:
     description: Serverless SQL warehouse for SQL tasks
     lookup:
