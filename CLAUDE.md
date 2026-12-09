@@ -1,0 +1,184 @@
+# CLAUDE.md: city_lakehouse
+
+Read this first, then `AGENTS.md` (Databricks AI Tools setup).
+
+## What this project is
+
+A production-style **Databricks lakehouse portfolio project**. Its job is to show prospective
+Databricks consulting clients clean, observable, low-cost data engineering. Everything should look like
+something a client would pay for: version-controlled, deployed with bundles, audited, documented.
+
+It ingests public data from several sources, then models it as bronze → silver → gold, with a
+star schema in gold joined through shared dimensions.
+
+**Hard constraints**
+- **Budget: under $100/month total** (target is about $30–60 once on Azure). Use serverless compute, jobs with
+  `availableNow` triggers, the smallest SQL warehouse with auto-stop, and no always-on clusters.
+- **Current platform: Databricks Free Edition** (serverless-only, non-commercial). The plan is to move the `prod`
+  target to **Azure Databricks** later. Keep code portable: no hard-coded catalogs, schemas or hosts.
+
+## How to work with me (the owner)
+
+- **I lead, you assist.** Propose a plan and explain the *why* before writing large amounts of code.
+  Prefer small, reviewable steps. Ask before creating more than a couple of new files.
+- I want to understand everything that goes in, because I'll explain it to clients. Briefly explain the key
+  Databricks concepts you use.
+- Work on a **feature branch** and leave merging to me. Never push to `main` directly.
+- **Never deploy or run the `prod` target** unless I explicitly ask. `dev` is the default.
+- Never print, log or commit secrets. Never touch `~/.databrickscfg`.
+
+## Environment
+
+| Item | Value |
+|---|---|
+| CLI profile | `free` (personal access token; OAuth does **not** work on Free Edition) |
+| Workspace host | `https://dbc-b1975a82-0e29.cloud.databricks.com` |
+| Catalog | `workspace` (Free Edition default; always via `${var.catalog}`) |
+| Schemas | `bronze`, `silver`, `gold`, `ops` (already created except `ops`) |
+| Landing volume | `/Volumes/workspace/bronze/landing/<source_name>/` |
+| Secret scope | `project_keys` with keys `socrata_app_token`, `fred_api_key` |
+| Editor | VSCodium + Databricks extension, connected via the `free` profile |
+| Outbound internet | Works from notebooks (verified: Socrata, FRED and Open-Meteo all return 200) |
+
+Common commands (the dev target is the default and already pinned to the `free` profile):
+```bash
+databricks bundle validate
+databricks bundle deploy
+databricks bundle run <job_key>
+databricks bundle summary
+```
+
+## Bundle conventions (`databricks.yml`)
+
+- Variables: `catalog`, `bronze_schema`, `silver_schema`, `gold_schema`. Use these everywhere; never hard-code names.
+  (The template's single `schema` variable and per-user schemas were removed on purpose: this is a solo project.)
+- `dev` uses `mode: development` (prefixed `[dev …]`, schedules paused). `prod` currently also points at Free
+  Edition to practise production deploys; later only `host` and `profile` change for Azure.
+- One YAML per job in `resources/` (`<job_key>.job.yml`). Notebooks and code live in `src/`.
+- Every job passes the same **standard parameters** so the audit helper can find run context:
+  ```yaml
+  parameters:
+    - { name: catalog,       default: ${var.catalog} }
+    - { name: bronze_schema, default: ${var.bronze_schema} }
+    - { name: silver_schema, default: ${var.silver_schema} }
+    - { name: gold_schema,   default: ${var.gold_schema} }
+    - { name: job_id,        default: "{{job.id}}" }
+    - { name: job_run_id,    default: "{{job.run_id}}" }
+    - { name: job_name,      default: "{{job.name}}" }
+    - { name: environment,   default: ${bundle.target} }
+    - { name: code_version,  default: ${var.git_sha} }   # variable to add; CI fills it later
+  ```
+  Per-task: `task_run_id: "{{task.run_id}}"` and `task_key: "{{task.name}}"`.
+
+## Data sources
+
+| Source | API | Auth | Incremental strategy |
+|---|---|---|---|
+| Chicago 311 service requests | Socrata SODA, `https://data.cityofchicago.org/resource/v6vf-nfxy.json` | `X-App-Token` header | `last_modified_date`, ordered by `last_modified_date, sr_number` |
+| Chicago traffic crashes | Socrata SODA (same portal; confirm dataset id) | `X-App-Token` | modified date; needs a spatial join to community area in silver |
+| Weather | Open-Meteo `api.open-meteo.com/v1/forecast` + archive API | none (non-commercial, CC BY 4.0, attribution required) | daily, by date |
+| Economic indicators | FRED `api.stlouisfed.org/fred/series/observations` | `api_key` param, `file_type=json` | monthly; values get revised, so keep vintages |
+
+Socrata specifics: page with `$limit`/`$offset` until a page comes back short; retry 429/5xx with backoff;
+timestamps are **Chicago local time with no timezone**; every value arrives as a string, and some fields may
+be missing entirely. Field names used so far (verify against the real API): `sr_number`, `sr_type`,
+`owner_department`, `status`, `origin`, `created_date`, `last_modified_date`, `closed_date`, `street_address`,
+`zip_code`, `ward`, `community_area`, `latitude`, `longitude`.
+
+## Architecture
+
+```
+Source API ──► landing volume (raw NDJSON, ingest_date=YYYY-MM-DD/)
+            ──► bronze table (Auto Loader, availableNow, all strings + _ingested_at/_source_file)
+            ──► silver table (typed, de-duplicated, MERGE on business key; Lakeflow Declarative Pipelines + expectations)
+            ──► gold star schema
+```
+
+**Ingestion pattern (landing):** a state file `<source_root>/_state/watermark.json` stores the newest
+incremental value landed. Each run pulls `> watermark − overlap_hours` (default 6); first run backfills
+`backfill_days` (default 7). The watermark is written **only after all pages land** (temp file + `os.replace`).
+Duplicates from the overlap are expected; silver removes them.
+A draft notebook for this exists outside the repo (`ingest_chicago_311.py`). It still needs to be wired to the
+audit helper, then generalised so a new Socrata source is mostly configuration.
+
+**Gold ERD (agreed):**
+- Shared dimensions: `dim_date` (date_key, calendar_date, month_key, day_of_week, is_holiday),
+  `dim_area` (community_area_id, area_name, side_of_city, boundary)
+- `dim_request_type` (311), `dim_series` (FRED)
+- Facts: `fact_311_request` (one row per request), `fact_crash` (one row per crash), `fact_weather` (one row per day),
+  `fact_econ` (one row per series per month; joins `dim_date` on `month_key`)
+- Mart: `mart_daily_area` (date × area: requests_opened, crashes, precip_mm) for the dashboard
+
+## Audit framework (designed; build this next)
+
+Two **append-only** tables in `workspace.ops` (`delta.appendOnly = true`), with views on top. Parent/child is
+**job → task, one-to-many on `job_run_id`**.
+
+- `ops.task_run_audit`: child, **events**: one `START` and one `END` row per task run.
+- `ops.job_run_audit`: parent; one row each time `finalize_audit` runs (repair runs append a newer row).
+- `ops.v_task_runs`: START joined to the latest END per `task_run_id`; a START with no END shows as `NO_END_EVENT`.
+- `ops.v_job_runs`: latest row per `job_run_id`.
+
+`task_run_audit` columns: event_id, event_type (START/END), event_ts, event_date (generated), job_id, job_run_id,
+task_run_id, job_name, task_key, attempt_number, environment, code_version, pipeline_layer
+(landing/bronze/silver/gold/ops), source_name, target_object, status (RUNNING on START; SUCCEEDED/FAILED/SKIPPED on
+END), error_class, error_message, load_mode (backfill/incremental/full_refresh), window_start, window_end,
+watermark_before, watermark_after (watermarks/windows are STRING), rows_read, **rows_written, rows_inserted,
+rows_updated, rows_deleted**, rows_rejected, files_written, bytes_written, api_calls, api_retries,
+parameters (JSON string), metrics (JSON string). `CLUSTER BY (event_date, job_name)`.
+
+`job_run_audit` columns: audit_id, job_id, job_run_id, job_name, environment, code_version, trigger_type,
+started_at, ended_at, duration_seconds, status (SUCCEEDED/FAILED/PARTIAL), tasks_total, tasks_succeeded,
+tasks_failed, tasks_no_end, rows_written_total, rows_inserted_total, rows_updated_total, rows_deleted_total,
+finalized_at. `CLUSTER BY (job_name)`.
+
+**Helper API**, to live in `src/city_lakehouse/common/audit.py`:
+```python
+with audit_run(spark, dbutils, pipeline_layer="landing", source_name="chicago_311", target_object=path) as run:
+    run.set(load_mode=..., window_start=..., watermark_before=...)   # overwrite a value
+    run.add(api_calls=1, rows_written=n, files_written=1)            # add to a counter
+    run.capture_delta_metrics("workspace.silver.chicago_311")       # rows inserted/updated/deleted from Delta history
+    run.skip("No new records")                                       # end as SKIPPED
+```
+Rules: reads run context from widgets (interactive runs log with `environment="interactive"`); captures all widget
+values as `parameters`; writes START on enter and END on exit; on an exception, writes FAILED then **re-raises**;
+a failure to write the audit row only prints a warning and never breaks the pipeline. `capture_delta_metrics` tags
+commits with `spark.databricks.delta.commitInfo.userMetadata = task_run_id=<id>` and reads the matching
+`DESCRIBE HISTORY` operationMetrics (`numTargetRowsInserted/Updated/Deleted`, `numOutputRows`).
+
+**`finalize_audit` task:** the last task in every job, `run_if: ALL_DONE`, depends on all other tasks. It reads
+`v_task_runs` for the run, appends a `job_run_audit` row, and **raises if the job's status is FAILED** so the job
+shows red.
+
+Later: compare against `system.lakeflow.*` and `system.billing.usage` (if Free Edition exposes them) for cost per
+run and runs that died without an END event.
+
+## Current status
+
+Done: CLI and VSCodium setup, schemas `bronze/silver/gold`, landing volume, secret scope and keys, API smoke test,
+bundle skeleton with layer variables, ERD design, audit design (locked), template cleanup (sample notebook/job/tests,
+`main` script entry removed; README rewritten).
+
+In progress: `resources/setup_ops.job.yml` and the `warehouse_id` variable exist, but `src/ops/create_audit_tables.sql`
+does not yet, so `bundle validate` is expected to fail until step 2 adds it.
+
+## Next steps (in order)
+
+1. ~~**Clean up the template**~~ (done).
+2. **Audit tables:** `src/ops/create_audit_tables.sql` (schema `ops`, both tables, both views, idempotent with
+   `IF NOT EXISTS` / `OR REPLACE`); `resources/setup_ops.job.yml` (one SQL task) is already written. `bundle validate`
+   must pass. Deploy, run, verify in Catalog Explorer.
+3. **`audit.py` helper** + unit tests with `pytest` (mock spark/dbutils where needed).
+4. **`finalize_audit` notebook** (shared by every job).
+5. **Chicago 311 ingestion job** (`ingest_chicago_311`): land_raw → load_bronze → finalize_audit, using the helper.
+6. Generalise the Socrata ingestion; add traffic crashes, then weather and FRED.
+7. Silver (Lakeflow + expectations), gold star schema, AI/BI dashboard, cost dashboard from system tables.
+8. GitHub Actions: `bundle validate` on pull requests; later deploy.
+9. Move `prod` to Azure Databricks.
+
+## Style
+
+- Python 3.12, `ruff` (line length 120). Short, readable notebooks with markdown cells explaining each step.
+- Table names: `<layer>.<source>` in bronze/silver; `fact_`, `dim_`, `mart_` in gold; snake_case everywhere.
+- Prefer reusable modules in `src/city_lakehouse/` over copy-pasted notebook code.
+- Comment tables and columns in DDL. Keep everything idempotent so re-running is always safe.
