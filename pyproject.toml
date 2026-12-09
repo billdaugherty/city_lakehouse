@@ -26,3 +26,9 @@ build-backend = "hatchling.build"
 
 [tool.ruff]
 line-length = 120
+# Globals that Databricks injects into notebooks.
+builtins = ["spark", "dbutils", "display"]
+
+[tool.ruff.lint.per-file-ignores]
+# Notebooks import shared code after adding src/ to sys.path.
+"src/ops/*.py" = ["E402"]

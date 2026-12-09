@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS task_run_audit (
   task_run_id      STRING    COMMENT 'Task run id; pairs START with END.',
   job_name         STRING    COMMENT 'Job name.',
   task_key         STRING    COMMENT 'Task key within the job.',
-  attempt_number   INT       COMMENT 'Retry attempt of the task run (0 = first attempt).',
+  attempt_number   INT       COMMENT 'Execution count of the task in this job run (1 = first; retries/repairs add 1).',
   environment      STRING    COMMENT 'Bundle target (dev/prod) or "interactive".',
   code_version     STRING    COMMENT 'Git commit SHA of the deployed code.',
   pipeline_layer   STRING    COMMENT 'landing, bronze, silver, gold or ops.',
@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS task_run_audit (
 CLUSTER BY (event_date, job_name)
 COMMENT 'Append-only task run events: one START and one END row per task run. Read through v_task_runs.'
 TBLPROPERTIES ('delta.appendOnly' = 'true');
+
+-- Comment fixes for tables that already exist (CREATE ... IF NOT EXISTS skips them). Safe to re-run.
+ALTER TABLE task_run_audit ALTER COLUMN attempt_number
+  COMMENT 'Execution count of the task in this job run (1 = first; retries/repairs add 1).';
 
 -- ---------------------------------------------------------------------------------------------------------------------
 -- job_run_audit (parent): one row each time finalize_audit runs; a repair run appends a newer row.

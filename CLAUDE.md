@@ -68,9 +68,23 @@ databricks bundle summary
     - { name: job_run_id,    default: "{{job.run_id}}" }
     - { name: job_name,      default: "{{job.name}}" }
     - { name: environment,   default: ${bundle.target} }
-    - { name: code_version,  default: ${var.git_sha} }   # variable to add; CI fills it later
+    - { name: code_version,  default: "${bundle.git.commit}" }   # last commit at deploy time (not uncommitted edits)
   ```
-  Per-task: `task_run_id: "{{task.run_id}}"` and `task_key: "{{task.name}}"`.
+  Per-task `base_parameters`: `task_run_id: "{{task.run_id}}"`, `task_key: "{{task.name}}"`,
+  `attempt_number: "{{task.execution_count}}"` (1-based). Every job ends with the shared finalize task:
+  ```yaml
+  - task_key: finalize_audit
+    depends_on: [ { task_key: <every other task> } ]
+    run_if: ALL_DONE
+    notebook_task:
+      notebook_path: ../src/ops/finalize_audit.py
+      base_parameters: { trigger_type: "{{job.trigger.type}}" }
+  ```
+- Notebooks are `.py` files in Databricks source format (`# COMMAND ----------`). They import `city_lakehouse` by
+  adding `../` (the deployed `src/`) to `sys.path` (no wheel while there are no third-party dependencies).
+- Serverless retries a failed task once by default, and `max_retries: 0` set from the bundle is not applied (the zero
+  is dropped), so a failed task and `finalize_audit` each run twice. Tasks must be safe to retry.
+- Health check: `databricks bundle run audit_smoke --params mode=success|skip|fail|exit`.
 
 ## Data sources
 
@@ -150,12 +164,16 @@ unknown field names. `skip()` raises `SkipRun` (a `BaseException`, so `except Ex
 `delta_metrics` records the table version on entry and sums `DESCRIBE HISTORY` operationMetrics of newer commits on
 exit; it assumes one writer per table. Tagging commits via `spark.databricks.delta.commitInfo.userMetadata` was the
 original design but **serverless rejects that conf** (`CONFIG_NOT_AVAILABLE`, verified 2026-12-08).
-To verify in the first real job (step 5): the class name of the `dbutils.notebook.exit()` exception (treated as
-SUCCEEDED via `_CLEAN_EXIT_NAMES`) and whether any dynamic value exists for `attempt_number` (NULL until then).
+Verified in `audit_smoke` (2026-12-08): `dbutils.notebook.exit()` inside the block is recorded as SUCCEEDED;
+`{{task.execution_count}}` fills `attempt_number`.
 
-**`finalize_audit` task:** the last task in every job, `run_if: ALL_DONE`, depends on all other tasks. It reads
-`v_task_runs` for the run, appends a `job_run_audit` row, and **raises if the job's status is FAILED** so the job
-shows red.
+**`finalize_audit` task** (`src/ops/finalize_audit.py`, logic in `src/city_lakehouse/common/finalize.py`): the last
+task in every job, `run_if: ALL_DONE`, depends on all other tasks. It reads `v_task_runs` for the run, keeps the
+**latest attempt per `task_key`** (so a successful repair counts as fixed), appends a `job_run_audit` row, and
+**raises `JobRunFailed` unless the status is SUCCEEDED**, because Databricks judges a run by its leaf tasks.
+Status: SUCCEEDED (all tasks SUCCEEDED/SKIPPED), PARTIAL (some failed or have no END, some succeeded), FAILED (none
+succeeded, or no audited task runs found). It does not write task events for itself. If it can't read the view it
+fails; if it can't write its row it only warns.
 
 Later: compare against `system.lakeflow.*` and `system.billing.usage` (if Free Edition exposes them) for cost per
 run and runs that died without an END event.
@@ -165,7 +183,8 @@ run and runs that died without an END event.
 Done: CLI and VSCodium setup, schemas `bronze/silver/gold`, landing volume, secret scope and keys, API smoke test,
 bundle skeleton with layer variables, ERD design, audit design (locked), template cleanup (sample notebook/job/tests,
 `main` script entry removed; README rewritten), audit tables and views in `workspace.ops` (created by the `setup_ops`
-job; deployed and run in dev), `audit.py` helper (unit tests run offline; verified end-to-end on serverless).
+job; deployed and run in dev), `audit.py` helper (unit tests run offline; verified end-to-end on serverless),
+`finalize_audit` notebook + `audit_smoke` health-check job (all four modes verified in dev).
 
 Testing: `uv run pytest`. `tests/conftest.py` starts Databricks Connect only when a test requests the `spark` fixture,
 so pure unit tests need no workspace. The `free` profile uses `auth_type=databricks-cli`, so the `databricks` binary
@@ -180,7 +199,7 @@ because tasks append concurrently); `job_id`/`job_run_id`/`task_run_id` are STRI
 1. ~~**Clean up the template**~~ (done).
 2. ~~**Audit tables**~~ (done: `src/ops/create_audit_tables.sql` + `resources/setup_ops.job.yml`).
 3. ~~**`audit.py` helper**~~ (done).
-4. **`finalize_audit` notebook** (shared by every job).
+4. ~~**`finalize_audit` notebook**~~ (done).
 5. **Chicago 311 ingestion job** (`ingest_chicago_311`): land_raw → load_bronze → finalize_audit, using the helper.
 6. Generalise the Socrata ingestion; add traffic crashes, then weather and FRED.
 7. Silver (Lakeflow + expectations), gold star schema, AI/BI dashboard, cost dashboard from system tables.

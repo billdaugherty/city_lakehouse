@@ -1,0 +1,39 @@
+# Health check for the audit framework: one audited task + finalize_audit.
+# Run with: databricks bundle run audit_smoke --params mode=fail   (modes: success, skip, fail, exit)
+
+resources:
+  jobs:
+    audit_smoke:
+      name: audit_smoke
+      description: Exercises audit_run and finalize_audit end to end. Writes rows to the ops audit tables.
+
+      parameters:
+        - { name: catalog,       default: "${var.catalog}" }
+        - { name: ops_schema,    default: "${var.ops_schema}" }
+        - { name: bronze_schema, default: "${var.bronze_schema}" }
+        - { name: silver_schema, default: "${var.silver_schema}" }
+        - { name: gold_schema,   default: "${var.gold_schema}" }
+        - { name: job_id,        default: "{{job.id}}" }
+        - { name: job_run_id,    default: "{{job.run_id}}" }
+        - { name: job_name,      default: "{{job.name}}" }
+        - { name: environment,   default: "${bundle.target}" }
+        - { name: code_version,  default: "${bundle.git.commit}" }
+        - { name: mode,          default: success }
+
+      tasks:
+        - task_key: smoke
+          notebook_task:
+            notebook_path: ../src/ops/audit_smoke.py
+            base_parameters:
+              task_run_id: "{{task.run_id}}"
+              task_key: "{{task.name}}"
+              attempt_number: "{{task.execution_count}}"
+
+        - task_key: finalize_audit
+          depends_on:
+            - task_key: smoke
+          run_if: ALL_DONE
+          notebook_task:
+            notebook_path: ../src/ops/finalize_audit.py
+            base_parameters:
+              trigger_type: "{{job.trigger.type}}"
