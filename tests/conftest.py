@@ -1,33 +1,43 @@
-"""This file configures pytest, initializes Databricks Connect, and provides fixtures for Spark and loading test data."""
+"""Pytest configuration and fixtures.
 
-import os, sys, pathlib
+Databricks Connect is started lazily: only tests that request the ``spark`` fixture (directly or via
+``load_fixture``) connect to the workspace. Pure unit tests run offline, which keeps CI free of credentials.
+"""
+
+import csv
+import json
+import os
+import pathlib
+import sys
 from contextlib import contextmanager
 
+import pytest
 
 try:
     from databricks.connect import DatabricksSession
     from databricks.sdk import WorkspaceClient
     from pyspark.sql import SparkSession
-    import pytest
-    import json
-    import csv
-    import os
-except ImportError:
+except ImportError as exc:
     raise ImportError(
-        "Test dependencies not found.\n\nRun tests using 'uv run pytest'. See http://docs.astral.sh/uv to learn more about uv."
-    )
+        "Test dependencies not found.\n\nRun tests using 'uv run pytest'. See http://docs.astral.sh/uv to learn more."
+    ) from exc
 
 
-@pytest.fixture()
-def spark() -> SparkSession:
-    """Provide a SparkSession fixture for tests.
+@pytest.fixture(scope="session")
+def spark(pytestconfig: pytest.Config) -> SparkSession:
+    """Provide a Databricks Connect SparkSession, created on first use.
 
     Minimal example:
         def test_uses_spark(spark):
             df = spark.createDataFrame([(1,)], ["x"])
             assert df.count() == 1
     """
-    return DatabricksSession.builder.getOrCreate()
+    with _allow_stderr_output(pytestconfig):
+        _enable_fallback_compute()
+        # For DB Connect 15+, validate version compatibility with the remote compute.
+        if hasattr(DatabricksSession.builder, "validateSession"):
+            return DatabricksSession.builder.validateSession().getOrCreate()
+        return DatabricksSession.builder.getOrCreate()
 
 
 @pytest.fixture()
@@ -78,17 +88,3 @@ def _allow_stderr_output(config: pytest.Config):
             yield
     else:
         yield
-
-
-def pytest_configure(config: pytest.Config):
-    """Configure pytest session."""
-    with _allow_stderr_output(config):
-        _enable_fallback_compute()
-
-        # Initialize Spark session eagerly, so it is available even when
-        # SparkSession.builder.getOrCreate() is used. For DB Connect 15+,
-        # we validate version compatibility with the remote cluster.
-        if hasattr(DatabricksSession.builder, "validateSession"):
-            DatabricksSession.builder.validateSession().getOrCreate()
-        else:
-            DatabricksSession.builder.getOrCreate()
