@@ -13,3 +13,8 @@ resources:
               path: ../src/ops/create_audit_tables.sql
               source: WORKSPACE
             warehouse_id: ${var.warehouse_id}
+            # Read in the SQL as named parameter markers (:catalog, :ops_schema).
+            # Only these two: this setup job doesn't use the audit helper, so the standard run-context params are omitted.
+            parameters:
+              catalog: ${var.catalog}
+              ops_schema: ${var.ops_schema}
